@@ -2,6 +2,7 @@ import json
 import os
 import platform
 import tempfile
+from enum import Enum
 from typing import Optional
 
 # Recommended models for different providers
@@ -292,4 +293,25 @@ CONVERSATION_WORKER_REALTIME_VERIFY_INITIAL_BACKOFF_SECONDS = float(
 )
 CONVERSATION_WORKER_REALTIME_VERIFY_MAX_BACKOFF_SECONDS = float(
     os.environ.get("CONVERSATION_WORKER_REALTIME_VERIFY_MAX_BACKOFF_SECONDS", 120.0)
+)
+
+
+class ConversationTransport(str, Enum):
+    """Where the conversation worker claims, reads and writes conversations.
+
+    SUPABASE: PostgREST RPCs plus the Realtime websocket for the wake signal.
+    SERVICE: an HTTP conversation service (long-poll claim, no Realtime).
+    The UI picks the same side from HolmesStatus.metadata.
+    """
+
+    SUPABASE = "supabase"
+    SERVICE = "service"
+
+
+CONVERSATION_TRANSPORT = ConversationTransport(
+    os.environ.get("CONVERSATION_TRANSPORT", "supabase").strip().lower()
+)
+# Base of the conversation service API; the agent endpoints hang off /agent.
+CONVERSATIONS_SERVICE_URL = os.environ.get(
+    "CONVERSATIONS_SERVICE_URL", f"{ROBUSTA_API_ENDPOINT}/api/conversations/v1"
 )

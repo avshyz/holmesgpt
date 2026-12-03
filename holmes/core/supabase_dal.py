@@ -8,6 +8,7 @@ import ssl
 import threading
 from datetime import datetime, timedelta
 from enum import Enum
+from functools import cached_property
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 from urllib.request import getproxies, proxy_bypass
@@ -35,12 +36,14 @@ from tenacity import (
 )
 
 from holmes.common.env_vars import (
+    CONVERSATION_TRANSPORT,
     ROBUSTA_ACCOUNT_ID,
     ROBUSTA_CONFIG_PATH,
     STORE_API_KEY,
     STORE_EMAIL,
     STORE_PASSWORD,
     STORE_URL,
+    ConversationTransport,
 )
 from holmes.core.resource_instruction import (
     ResourceInstructionDocument,
@@ -63,6 +66,9 @@ if TYPE_CHECKING:
     # this module, so importing the other direction at runtime would close
     # the cycle. We just need the name for the parameter annotation.
     from holmes.core.usage_recorder import UsageRecorderState
+    from holmes.core.conversations_worker.service_transport import (
+        ConversationServiceTransport,
+    )
 
 SUPABASE_TIMEOUT_SECONDS = int(os.getenv("SUPABASE_TIMEOUT_SECONDS", 60))
 
@@ -458,6 +464,17 @@ class SupabaseDal:
                 )
                 raise SupabaseConnectionException(e, self.url) from e
             raise
+
+    def get_access_token(self) -> str:
+        """The session's Supabase JWT, refreshed by the auth client when it is
+        near expiry; signs in first when the client holds no session."""
+        session = self.client.auth.get_session()
+        if session is None:
+            self.sign_in()
+            session = self.client.auth.get_session()
+        if session is None:
+            raise ValueError("Authentication failed: no session after sign-in")
+        return session.access_token
 
     def unzip_evidence_file(self, data):
         try:
@@ -1252,6 +1269,21 @@ class SupabaseDal:
 
     # ---- M2: Conversations worker DAL methods ----
 
+    @cached_property
+    def _service_transport(self) -> Optional["ConversationServiceTransport"]:
+        """The service transport on CONVERSATION_TRANSPORT=service, else None.
+
+        Built on first use: conversations_worker imports this module at load
+        time, so the transport cannot be imported at the top.
+        """
+        if CONVERSATION_TRANSPORT is not ConversationTransport.SERVICE:
+            return None
+        from holmes.core.conversations_worker.service_transport import (
+            ConversationServiceTransport,
+        )
+
+        return ConversationServiceTransport(self)
+
     def is_realtime_enabled(self) -> Optional[bool]:
         """
         Check whether Supabase Realtime is enabled by calling the
@@ -1340,6 +1372,11 @@ class SupabaseDal:
             return []
         if limit <= 0:
             return []
+
+        if self._service_transport:
+            # A failure propagates after the transport's retries: the service
+            # claim loop backs off on it, which it cannot do on an empty answer.
+            return self._service_transport.claim(self.cluster, holmes_id, limit)
 
         # Retry transient infra errors (DNS/5xx) so a hiccup doesn't skip a poll.
         @retry(
@@ -1541,12 +1578,16 @@ class SupabaseDal:
                 raise
 
         try:
+            if self._service_transport:
+                return self._service_transport.post_conversation_events(
+                    conversation_id, assignee, request_sequence, events, compact
+                )
             return _post_with_retry()
         except ConversationReassignedError:
             raise
         except Exception:
             logging.exception(
-                "Supabase error while posting conversation events (after retries)",
+                "Error while posting conversation events (after retries)",
                 exc_info=True,
             )
             raise
@@ -1610,12 +1651,16 @@ class SupabaseDal:
                 raise
 
         try:
+            if self._service_transport:
+                return self._service_transport.update_conversation_status(
+                    conversation_id, request_sequence, assignee, status
+                )
             return _update_with_retry()
         except ConversationReassignedError:
             raise
         except Exception:
             logging.exception(
-                "Supabase error while updating conversation status (after retries)",
+                "Error while updating conversation status (after retries)",
                 exc_info=True,
             )
             return False
@@ -1666,10 +1711,14 @@ class SupabaseDal:
             return res.data or []
 
         try:
+            if self._service_transport:
+                return self._service_transport.get_conversation_events(
+                    conversation_id, include_compacted, min_seq
+                )
             return _fetch_with_retry()
         except Exception:
             logging.exception(
-                "Supabase error while fetching conversation events (after retries)",
+                "Error while fetching conversation events (after retries)",
                 exc_info=True,
             )
             return []
