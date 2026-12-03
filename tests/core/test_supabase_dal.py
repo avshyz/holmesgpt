@@ -106,6 +106,41 @@ class TestSignIn:
         mock_dal.client.postgrest.auth.assert_called_once_with("access-token")
 
 
+class TestGetAccessToken:
+    """Tests for SupabaseDal.get_access_token()."""
+
+    @pytest.fixture
+    def mock_dal(self):
+        with patch("holmes.core.supabase_dal.create_client"):
+            dal = SupabaseDal(cluster="test-cluster")
+            dal.enabled = True
+            dal.client = Mock()
+            dal.sign_in = Mock()
+            return dal
+
+    def test_returns_the_session_token_without_signing_in(self, mock_dal):
+        mock_dal.client.auth.get_session.return_value = Mock(access_token="jwt-1")
+
+        assert mock_dal.get_access_token() == "jwt-1"
+        mock_dal.sign_in.assert_not_called()
+
+    def test_signs_in_when_there_is_no_session(self, mock_dal):
+        mock_dal.client.auth.get_session.side_effect = [
+            None,
+            Mock(access_token="jwt-2"),
+        ]
+
+        assert mock_dal.get_access_token() == "jwt-2"
+        mock_dal.sign_in.assert_called_once_with()
+
+    def test_raises_when_sign_in_leaves_no_session(self, mock_dal):
+        mock_dal.client.auth.get_session.return_value = None
+
+        with pytest.raises(ValueError, match="no session"):
+            mock_dal.get_access_token()
+        mock_dal.sign_in.assert_called_once_with()
+
+
 class TestIsRealtimeEnabled:
     """Tests for SupabaseDal.is_realtime_enabled()."""
 
